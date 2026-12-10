@@ -53,6 +53,9 @@ pub struct Config {
     pub desk_notices: bool,
     /// Install new builds from GitHub by itself.
     pub auto_update: bool,
+    /// Send the ping history to the desk box's Network page. Only matters
+    /// while `desk_enabled` is on and history is kept.
+    pub desk_pings: bool,
 }
 
 impl Default for Config {
@@ -74,6 +77,7 @@ impl Default for Config {
             desk_token: String::new(),
             desk_notices: true,
             auto_update: true,
+            desk_pings: true,
         }
     }
 }
