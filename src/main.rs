@@ -11,6 +11,7 @@ mod schedule;
 mod stats;
 mod toast;
 mod update;
+mod upload;
 
 #[cfg(windows)]
 mod app;

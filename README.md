@@ -74,6 +74,7 @@ the Settings window or by hand (restart the app after hand edits):
   "desk_url": "",
   "desk_token": "",
   "desk_notices": true,
+  "desk_pings": true,
   "auto_update": true
 }
 ```
@@ -95,6 +96,7 @@ the Settings window or by hand (restart the app after hand edits):
 | `desk_url` | The desk box's address, for example `http://192.168.86.20:3006` | `http://` or `https://`; needed when `desk_enabled` is on |
 | `desk_token` | The desk token from the box's Settings | needed when `desk_enabled` is on |
 | `desk_notices` | Show the box's notices as tray pop-ups (only while `desk_enabled` is on) | `true` / `false`; on if missing |
+| `desk_pings` | Send the ping history to the desk box's Network page (only while `desk_enabled` is on and history is kept) | `true` / `false`; on if missing |
 | `auto_update` | Install new builds by itself | `true` / `false` |
 
 With the schedule on, `interval_secs` is used inside the active window and
@@ -146,6 +148,19 @@ ignore notices; reporting the lock state carries on.
 
 The box's side, and what the lamp does with it, is in local-docker's
 `docs/desk-presence.md`.
+
+### Ping history on the box
+
+While desk reporting is on and history is kept, PingAgent also sends its ping
+history to the box's `POST <desk_url>/api/net/pings` once a minute, with the
+same token, as
+`{"source": "pc", "host": "192.168.86.1", "samples": [[1800000000, 12, "reply"], [1800000005, null, "timeout"], ...]}`.
+It first posts an empty batch to learn the newest time the box already has
+(`last` in the reply), then sends only newer rows for the current host, at
+most 7 days back and 2000 to a post. A failed post is tried again on the next
+round. The box's Network page charts the PC's pings next to its own wired
+pings and says whether loss points at the PC's Wi-Fi, the router or the
+broadband line. Set `"desk_pings": false` in `config.json` to stop sending.
 
 ## Updates
 

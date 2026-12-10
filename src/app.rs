@@ -34,6 +34,7 @@ use crate::stats::{icon_text, outcome_label, PingOutcome, Stats};
 use crate::toast;
 use crate::tray::{self, TrayEvent, TrayIcon};
 use crate::update::{self, UpdateMsg, UpdateStatus};
+use crate::upload;
 
 /// Number of recent results kept for the average / loss figures.
 const HISTORY: usize = 60;
@@ -233,6 +234,7 @@ pub fn run() {
     let ui = build_ui(app).expect("Failed to build the user interface");
     ui.start_worker();
     ui.start_desk();
+    ui.start_uploader();
     ui.start_updater();
     ui.refresh();
 
@@ -765,6 +767,26 @@ impl App {
         self.state.borrow_mut().desk_tx = Some(tx);
     }
 
+    /// The thread that sends the ping history to the desk box.
+    fn start_uploader(&self) {
+        let Some(dir) = History::default_dir() else {
+            return;
+        };
+        let shared = self.state.borrow().shared_config.clone();
+        std::thread::Builder::new()
+            .name("upload".into())
+            .spawn(move || {
+                upload::run_uploader(
+                    shared,
+                    History::new(dir),
+                    upload::FIRST,
+                    upload::EVERY,
+                    upload::post,
+                )
+            })
+            .expect("failed to start the upload thread");
+    }
+
     /// The thread that checks GitHub for new builds.
     fn start_updater(&self) {
         let (tx, rx) = channel::<UpdateMsg>();
@@ -1123,6 +1145,8 @@ impl App {
                 desk_token: self.desk_token_input.text(),
                 desk_notices: self.desk_notices_check.check_state() == nwg::CheckBoxState::Checked,
                 auto_update: self.auto_update_check.check_state() == nwg::CheckBoxState::Checked,
+                // Not in the Settings window: kept as it is in config.json.
+                desk_pings: self.state.borrow().config.desk_pings,
             };
             cfg.validate()?;
             Ok(cfg.normalized())
