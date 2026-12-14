@@ -2,6 +2,7 @@
 // Off Windows only the unit tests are meaningful; most code is unused there.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod calls;
 mod config;
 mod desk;
 mod history;

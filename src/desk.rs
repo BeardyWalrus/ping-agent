@@ -1,8 +1,11 @@
-//! The PC's lock state, posted to the desk box (local-docker's
-//! `POST /api/desk/presence`), so the desk lamp knows when you're at the PC.
+//! The PC's lock state, and whether it's in a call, posted to the desk box
+//! (local-docker's `POST /api/desk/presence`): the desk lamp knows when
+//! you're at the PC, and the drink reminder goes quiet (the robot's screen
+//! and lights, no chime) while you're in a meeting.
 //!
-//! A post goes out at once when the session locks or unlocks, and again every
-//! 30 seconds with the current state. A failed post isn't retried early: the
+//! A post goes out at once when the session locks or unlocks or a call starts
+//! or ends (the microphone is looked at every few seconds, see `calls`), and
+//! again every 30 seconds with the current state. A failed post isn't retried early: the
 //! next heartbeat is the retry. The box drops the state after 2 minutes with
 //! no post, which covers sleep and shutdown.
 //!
@@ -15,7 +18,7 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 
@@ -43,8 +46,8 @@ pub enum DeskStatus {
     Off,
     /// On, but nothing posted yet.
     Starting,
-    /// The box took the last post.
-    Sent { locked: bool },
+    /// The box took the last post. `call` names the app in a call, if any.
+    Sent { locked: bool, call: Option<String> },
     /// 401: the token doesn't match the box's.
     TokenWrong,
     /// 503: the box has no desk token set.
@@ -60,8 +63,11 @@ impl DeskStatus {
         match self {
             DeskStatus::Off => "Desk: off".into(),
             DeskStatus::Starting => "Desk: starting".into(),
-            DeskStatus::Sent { locked: true } => "Desk: locked, sent".into(),
-            DeskStatus::Sent { locked: false } => "Desk: unlocked, sent".into(),
+            DeskStatus::Sent {
+                call: Some(app), ..
+            } => format!("Desk: in a call ({app}), sent"),
+            DeskStatus::Sent { locked: true, .. } => "Desk: locked, sent".into(),
+            DeskStatus::Sent { locked: false, .. } => "Desk: unlocked, sent".into(),
             DeskStatus::TokenWrong => "Desk: token wrong".into(),
             DeskStatus::NoTokenOnBox => "Desk: no token set on the box".into(),
             DeskStatus::Refused(code) => format!("Desk: the box said HTTP {code}"),
@@ -93,9 +99,42 @@ pub fn presence_url(base: &str) -> String {
     format!("{}/api/desk/presence", base.trim().trim_end_matches('/'))
 }
 
-/// Only `locked` is sent, so the box keeps whatever else reports `busy`.
-pub fn body(locked: bool) -> String {
-    serde_json::json!({ "locked": locked, "source": "pc" }).to_string()
+/// What the PC says about itself in one post.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presence {
+    pub locked: bool,
+    /// Whether calls are reported at all (`desk_calls`). When they aren't,
+    /// `busy` is left out, so the box keeps whatever else reports it.
+    pub calls: bool,
+    /// The app in a call, if any.
+    pub call: Option<String>,
+}
+
+#[cfg(test)]
+impl Presence {
+    /// The lock state alone, as a copy with calls off sends it.
+    pub fn lock_only(locked: bool) -> Presence {
+        Presence {
+            locked,
+            calls: false,
+            call: None,
+        }
+    }
+}
+
+/// The post's body: `locked` always; `busy`, and the app's name as `detail`,
+/// when calls are reported.
+pub fn body(p: &Presence) -> String {
+    if !p.calls {
+        return serde_json::json!({ "locked": p.locked, "source": "pc" }).to_string();
+    }
+    match &p.call {
+        Some(app) => serde_json::json!({
+            "locked": p.locked, "busy": true, "source": "mic", "detail": app,
+        }),
+        None => serde_json::json!({ "locked": p.locked, "busy": false, "source": "pc" }),
+    }
+    .to_string()
 }
 
 /// A notice from the box, to show once as a tray notification.
@@ -232,18 +271,21 @@ impl SeenIds {
     }
 }
 
-pub fn status_for(code: u16, locked: bool) -> DeskStatus {
+pub fn status_for(code: u16, p: &Presence) -> DeskStatus {
     match code {
-        200..=299 => DeskStatus::Sent { locked },
+        200..=299 => DeskStatus::Sent {
+            locked: p.locked,
+            call: p.call.clone(),
+        },
         401 => DeskStatus::TokenWrong,
         503 => DeskStatus::NoTokenOnBox,
         other => DeskStatus::Refused(other),
     }
 }
 
-/// Post the lock state once, and read a notice from a 2xx reply. Never
-/// panics and never retries.
-pub fn post(base: &str, token: &str, locked: bool) -> Reply {
+/// Post the presence once, and read a notice from a 2xx reply. Never panics
+/// and never retries.
+pub fn post(base: &str, token: &str, p: &Presence) -> Reply {
     let agent = ureq::AgentBuilder::new()
         .timeout(TIMEOUT)
         .redirects(0)
@@ -252,17 +294,17 @@ pub fn post(base: &str, token: &str, locked: bool) -> Reply {
         .post(&presence_url(base))
         .set("X-Desk-Token", token)
         .set("Content-Type", "application/json")
-        .send_string(&body(locked));
+        .send_string(&body(p));
     match result {
         Ok(response) => {
-            let status = status_for(response.status(), locked);
+            let status = status_for(response.status(), p);
             let notice = match status {
                 DeskStatus::Sent { .. } => read_body(response).as_deref().and_then(parse_notice),
                 _ => None,
             };
             Reply { status, notice }
         }
-        Err(ureq::Error::Status(code, _)) => status_for(code, locked).into(),
+        Err(ureq::Error::Status(code, _)) => status_for(code, p).into(),
         Err(ureq::Error::Transport(_)) => DeskStatus::NotAnswering.into(),
     }
 }
@@ -288,47 +330,80 @@ pub enum DeskMsg {
 }
 
 /// The reporter thread's loop. `send` does the post (`post` in the app, a
-/// fake in tests). A notice id not seen before is put in `notices` for the
-/// UI thread to take, when `desk_notices` is on. `changed` is called after
-/// every new status or new notice.
+/// fake in tests); `detect` says which app is in a call (`calls::detect` in
+/// the app), and is asked every `check_every` while calls are reported. A
+/// post goes out at once on any change and otherwise every `heartbeat`. A
+/// notice id not seen before is put in `notices` for the UI thread to take,
+/// when `desk_notices` is on. `changed` is called after every new status or
+/// new notice.
+#[allow(clippy::too_many_arguments)]
 pub fn run_reporter(
     shared: Arc<Mutex<Config>>,
     rx: Receiver<DeskMsg>,
     status: Arc<Mutex<DeskStatus>>,
     notices: Arc<Mutex<Option<DeskNotice>>>,
     heartbeat: Duration,
-    send: impl Fn(&str, &str, bool) -> Reply,
+    check_every: Duration,
+    send: impl Fn(&str, &str, &Presence) -> Reply,
+    detect: impl Fn(&Config) -> Option<String>,
     changed: impl Fn(),
 ) {
     // The app starts at sign-in, in an unlocked session.
     let mut locked = false;
     let mut seen = SeenIds::default();
+    let mut last: Option<(Presence, Instant)> = None;
+    let mut force = true;
     loop {
         let cfg = shared.lock().unwrap().clone();
-        let reply = if cfg.desk_enabled && !cfg.desk_url.is_empty() {
-            send(&cfg.desk_url, &cfg.desk_token, locked)
-        } else {
-            DeskStatus::Off.into()
+        let on = cfg.desk_enabled && !cfg.desk_url.is_empty();
+        let calls = on && cfg.desk_calls;
+        let now = Presence {
+            locked,
+            calls,
+            call: if calls { detect(&cfg) } else { None },
         };
-        let differs = {
-            let mut s = status.lock().unwrap();
-            let differs = *s != reply.status;
-            *s = reply.status;
-            differs
-        };
-        let mut fresh = false;
-        if let (true, Some(notice)) = (cfg.desk_notices, reply.notice) {
-            if seen.first_time(&notice.id) {
-                *notices.lock().unwrap() = Some(notice);
-                fresh = true;
+        let due = force
+            || match &last {
+                None => true,
+                Some((p, at)) => *p != now || at.elapsed() >= heartbeat,
+            };
+        if due {
+            force = false;
+            let reply = if on {
+                send(&cfg.desk_url, &cfg.desk_token, &now)
+            } else {
+                DeskStatus::Off.into()
+            };
+            last = Some((now, Instant::now()));
+            let differs = {
+                let mut s = status.lock().unwrap();
+                let differs = *s != reply.status;
+                *s = reply.status;
+                differs
+            };
+            let mut fresh = false;
+            if let (true, Some(notice)) = (cfg.desk_notices, reply.notice) {
+                if seen.first_time(&notice.id) {
+                    *notices.lock().unwrap() = Some(notice);
+                    fresh = true;
+                }
+            }
+            if differs || fresh {
+                changed();
             }
         }
-        if differs || fresh {
-            changed();
-        }
-        match rx.recv_timeout(heartbeat) {
+        let until_heartbeat = last.as_ref().map_or(Duration::ZERO, |(_, at)| {
+            heartbeat.saturating_sub(at.elapsed())
+        });
+        let wait = if calls {
+            until_heartbeat.min(check_every)
+        } else {
+            until_heartbeat
+        };
+        match rx.recv_timeout(wait) {
             Ok(DeskMsg::Locked(now)) => locked = now,
-            Ok(DeskMsg::ConfigChanged) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(DeskMsg::ConfigChanged) => force = true,
+            Err(RecvTimeoutError::Timeout) => {}
             Ok(DeskMsg::Quit) | Err(RecvTimeoutError::Disconnected) => return,
         }
     }
@@ -415,6 +490,10 @@ mod tests {
         "notice": {"id": "co2-1794405600", "title": "Desk air is stuffy",
                    "text": "CO2 has been over 1200 ppm for 10 minutes (now 1340). Open a window or door for a few minutes.",
                    "path": "/air"}}"#;
+
+    fn sent(locked: bool) -> DeskStatus {
+        DeskStatus::Sent { locked, call: None }
+    }
 
     fn notice(id: &str) -> DeskNotice {
         DeskNotice {
@@ -586,8 +665,31 @@ mod tests {
 
     #[test]
     fn body_has_only_locked_and_source() {
-        let v: serde_json::Value = serde_json::from_str(&body(true)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body(&Presence::lock_only(true))).unwrap();
         assert_eq!(v, serde_json::json!({"locked": true, "source": "pc"}));
+    }
+
+    #[test]
+    fn body_says_busy_when_calls_are_reported() {
+        let in_call = Presence {
+            locked: false,
+            calls: true,
+            call: Some("MSTeams".into()),
+        };
+        let v: serde_json::Value = serde_json::from_str(&body(&in_call)).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"locked": false, "busy": true, "source": "mic", "detail": "MSTeams"})
+        );
+        let free = Presence {
+            call: None,
+            ..in_call
+        };
+        let v: serde_json::Value = serde_json::from_str(&body(&free)).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"locked": false, "busy": false, "source": "pc"})
+        );
     }
 
     #[test]
@@ -600,6 +702,14 @@ mod tests {
         assert_eq!(
             DeskStatus::NotAnswering.menu_line(),
             "Desk: box not answering"
+        );
+        assert_eq!(
+            DeskStatus::Sent {
+                locked: false,
+                call: Some("MSTeams".into())
+            }
+            .menu_line(),
+            "Desk: in a call (MSTeams), sent"
         );
     }
 
@@ -614,8 +724,8 @@ mod tests {
             fake::response("422 Unprocessable Entity", AIR_REPLY.as_bytes()),
         ]);
         assert_eq!(
-            post(&base, "tok", true),
-            DeskStatus::Sent { locked: true }.into()
+            post(&base, "tok", &Presence::lock_only(true)),
+            sent(true).into()
         );
         let req = rx.recv().unwrap();
         assert!(req.head.starts_with("POST /api/desk/presence "));
@@ -623,12 +733,12 @@ mod tests {
             .head
             .lines()
             .any(|l| l.eq_ignore_ascii_case("x-desk-token: tok")));
-        let sent: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-        assert_eq!(sent["locked"], true);
+        let posted: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(posted["locked"], true);
 
         // A 200 with a notice brings it back with the status.
-        let reply = post(&base, "tok", false);
-        assert_eq!(reply.status, DeskStatus::Sent { locked: false });
+        let reply = post(&base, "tok", &Presence::lock_only(false));
+        assert_eq!(reply.status, sent(false));
         let notice = reply.notice.unwrap();
         assert_eq!(notice.id, "co2-1794405600");
         assert_eq!(notice.title, "Desk air is stuffy");
@@ -636,14 +746,23 @@ mod tests {
 
         // A body that isn't JSON is still a good post, with no notice.
         assert_eq!(
-            post(&base, "tok", false),
-            DeskStatus::Sent { locked: false }.into()
+            post(&base, "tok", &Presence::lock_only(false)),
+            sent(false).into()
         );
 
-        assert_eq!(post(&base, "bad", false), DeskStatus::TokenWrong.into());
-        assert_eq!(post(&base, "tok", false), DeskStatus::NoTokenOnBox.into());
+        assert_eq!(
+            post(&base, "bad", &Presence::lock_only(false)),
+            DeskStatus::TokenWrong.into()
+        );
+        assert_eq!(
+            post(&base, "tok", &Presence::lock_only(false)),
+            DeskStatus::NoTokenOnBox.into()
+        );
         // A notice on a refusal is ignored.
-        assert_eq!(post(&base, "tok", false), DeskStatus::Refused(422).into());
+        assert_eq!(
+            post(&base, "tok", &Presence::lock_only(false)),
+            DeskStatus::Refused(422).into()
+        );
     }
 
     #[test]
@@ -655,7 +774,11 @@ mod tests {
             .unwrap()
             .port();
         assert_eq!(
-            post(&format!("http://127.0.0.1:{port}"), "tok", false),
+            post(
+                &format!("http://127.0.0.1:{port}"),
+                "tok",
+                &Presence::lock_only(false)
+            ),
             DeskStatus::NotAnswering.into()
         );
     }
@@ -680,12 +803,14 @@ mod tests {
                 s2,
                 Arc::new(Mutex::new(None)),
                 Duration::from_millis(1000),
-                move |url, token, locked| {
+                Duration::from_millis(1000),
+                move |url, token, p: &Presence| {
                     sent_tx
-                        .send((url.to_string(), token.to_string(), locked))
+                        .send((url.to_string(), token.to_string(), p.locked))
                         .unwrap();
-                    DeskStatus::Sent { locked }.into()
+                    sent(p.locked).into()
                 },
+                |_| None,
                 || {},
             )
         });
@@ -702,7 +827,103 @@ mod tests {
         assert!(t.elapsed() < Duration::from_millis(500));
         // Then the heartbeat repeats it.
         assert!(sent_rx.recv_timeout(wait).unwrap().2);
-        assert_eq!(*status.lock().unwrap(), DeskStatus::Sent { locked: true });
+        assert_eq!(*status.lock().unwrap(), sent(true));
+        tx.send(DeskMsg::Quit).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn reporter_posts_at_once_when_a_call_starts_and_ends() {
+        let cfg = Config {
+            desk_enabled: true,
+            desk_url: "http://box".into(),
+            desk_token: "tok".into(),
+            ..Config::default()
+        };
+        let shared = Arc::new(Mutex::new(cfg));
+        let status = Arc::new(Mutex::new(DeskStatus::Starting));
+        let mic: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let (tx, rx) = channel();
+        let (sent_tx, sent_rx) = channel();
+        let (s2, mic2) = (status.clone(), mic.clone());
+        let worker = std::thread::spawn(move || {
+            run_reporter(
+                shared,
+                rx,
+                s2,
+                Arc::new(Mutex::new(None)),
+                // A heartbeat far off, so every post below is a change.
+                Duration::from_secs(60),
+                Duration::from_millis(20),
+                move |_, _, p: &Presence| {
+                    sent_tx.send(body(p)).unwrap();
+                    DeskStatus::Sent {
+                        locked: p.locked,
+                        call: p.call.clone(),
+                    }
+                    .into()
+                },
+                move |_| mic2.lock().unwrap().clone(),
+                || {},
+            )
+        });
+        let wait = Duration::from_secs(3);
+        let next = || -> serde_json::Value {
+            serde_json::from_str(&sent_rx.recv_timeout(wait).unwrap()).unwrap()
+        };
+        // At start: free.
+        assert_eq!(next()["busy"], false);
+        // Teams takes the microphone: out within a check or two.
+        let t = std::time::Instant::now();
+        *mic.lock().unwrap() = Some("MSTeams".into());
+        let v = next();
+        assert_eq!(v["busy"], true);
+        assert_eq!(v["detail"], "MSTeams");
+        assert!(t.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            status.lock().unwrap().menu_line(),
+            "Desk: in a call (MSTeams), sent"
+        );
+        // Nothing more while it stays the same.
+        assert!(sent_rx.recv_timeout(Duration::from_millis(150)).is_err());
+        // The call ends.
+        *mic.lock().unwrap() = None;
+        assert_eq!(next()["busy"], false);
+        tx.send(DeskMsg::Quit).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn reporter_leaves_busy_out_when_calls_are_off() {
+        let cfg = Config {
+            desk_enabled: true,
+            desk_url: "http://box".into(),
+            desk_token: "tok".into(),
+            desk_calls: false,
+            ..Config::default()
+        };
+        let shared = Arc::new(Mutex::new(cfg));
+        let (tx, rx) = channel();
+        let (sent_tx, sent_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            run_reporter(
+                shared,
+                rx,
+                Arc::new(Mutex::new(DeskStatus::Starting)),
+                Arc::new(Mutex::new(None)),
+                Duration::from_secs(60),
+                Duration::from_millis(10),
+                move |_, _, p: &Presence| {
+                    sent_tx.send(body(p)).unwrap();
+                    sent(p.locked).into()
+                },
+                |_| panic!("looked at the microphone with calls off"),
+                || {},
+            )
+        });
+        let v: serde_json::Value =
+            serde_json::from_str(&sent_rx.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({"locked": false, "source": "pc"}));
         tx.send(DeskMsg::Quit).unwrap();
         worker.join().unwrap();
     }
@@ -720,7 +941,9 @@ mod tests {
                 s2,
                 Arc::new(Mutex::new(None)),
                 Duration::from_millis(50),
-                |_, _, _| panic!("posted while off"),
+                Duration::from_millis(10),
+                |_, _, _: &Presence| panic!("posted while off"),
+                |_| panic!("looked at the microphone while off"),
                 || {},
             )
         });
@@ -747,7 +970,7 @@ mod tests {
         let replies: Vec<Reply> = ids
             .iter()
             .map(|id| Reply {
-                status: DeskStatus::Sent { locked: false },
+                status: sent(false),
                 notice: id.map(notice),
             })
             .collect();
@@ -762,15 +985,17 @@ mod tests {
                 status,
                 slot2.clone(),
                 Duration::from_millis(5),
-                move |_, _, _| {
+                Duration::from_millis(5),
+                move |_, _, _: &Presence| {
                     let n = count.get();
                     count.set(n + 1);
                     let _ = posted_tx.send(n + 1);
                     replies
                         .get(n)
                         .cloned()
-                        .unwrap_or_else(|| DeskStatus::Sent { locked: false }.into())
+                        .unwrap_or_else(|| sent(false).into())
                 },
+                |_| None,
                 // What the UI thread does on the poke: take the notice.
                 move || {
                     if let Some(n) = slot2.lock().unwrap().take() {

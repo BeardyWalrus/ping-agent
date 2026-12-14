@@ -20,7 +20,7 @@ shows the latest round-trip time, in milliseconds, **as its tray icon**.
   and a **Start PingAgent when I sign in to Windows** checkbox.
 - **Desk box**: optionally tells a [local-docker](https://github.com/BeardyWalrus/local-docker)
   desk box when the PC is locked or unlocked, so its desk lamp knows you're there,
-  and shows the box's notices (such as "Desk air is stuffy") as quiet tray pop-ups.
+  and when you're in a call, so its drink reminder shows without a chime, and shows the box's notices (such as "Desk air is stuffy") as quiet tray pop-ups.
 - **Updates itself**: an installed copy installs each new build from GitHub
   releases by itself.
 - Small installer, or a single portable `PingAgent.exe`. No runtime to install, no admin rights.
@@ -75,6 +75,8 @@ the Settings window or by hand (restart the app after hand edits):
   "desk_token": "",
   "desk_notices": true,
   "desk_pings": true,
+  "desk_calls": true,
+  "desk_call_ignore": [],
   "auto_update": true
 }
 ```
@@ -96,6 +98,8 @@ the Settings window or by hand (restart the app after hand edits):
 | `desk_url` | The desk box's address, for example `http://192.168.86.20:3006` | `http://` or `https://`; needed when `desk_enabled` is on |
 | `desk_token` | The desk token from the box's Settings | needed when `desk_enabled` is on |
 | `desk_notices` | Show the box's notices as tray pop-ups (only while `desk_enabled` is on) | `true` / `false`; on if missing |
+| `desk_calls` | Tell the desk box when the PC is in a call (an app is using the microphone), so drink reminders don't chime (only while `desk_enabled` is on) | `true` / `false`; on if missing |
+| `desk_call_ignore` | Apps that hold the microphone without being a call, by exe or package name, for example `["chrome.exe"]` | a list; empty if missing |
 | `desk_pings` | Send the ping history to the desk box's Network page (only while `desk_enabled` is on and history is kept) | `true` / `false`; on if missing |
 | `auto_update` | Install new builds by itself | `true` / `false` |
 
@@ -110,7 +114,7 @@ the exe's current location. If you move the exe, untick and re-tick the box.
 
 ## Desk box
 
-With **Tell the desk box when this PC is locked** ticked, PingAgent posts the
+With **Tell the desk box when this PC is locked or in a call** ticked, PingAgent posts the
 session's lock state to the box's `POST <desk_url>/api/desk/presence`, with the
 desk token in an `X-Desk-Token` header and the body
 `{"locked": true|false, "source": "pc"}`. It posts at once when you lock or
@@ -119,6 +123,26 @@ without a post, which covers sleep and shutdown. A failed post isn't retried
 early: the next one is 30 seconds later. The tray menu shows how the last post
 went: **Desk: token wrong** (the box said 401), **Desk: no token set on the
 box** (503) or **Desk: box not answering**.
+
+### Calls
+
+While `desk_calls` is on (it is unless you turn it off in `config.json`),
+PingAgent also tells the box when you're in a call, so a drink reminder
+during a meeting shows on the robot's screen and lights with no chime. Every
+5 seconds it reads Windows' record of which apps are using the microphone
+(`CapabilityAccessManager\ConsentStore\microphone`). Any app using it now
+is a call: new Teams shows as `MSTeams`, and Zoom or a browser call counts
+too. Teams keeps the microphone open while you're muted, so a muted call
+still counts. A desktop app only counts while it's running, so one that
+crashed mid-call can't keep reminders quiet.
+
+A call starting or ending is posted at once, with
+`{"busy": true, "source": "mic", "detail": "MSTeams"}` or `{"busy": false}`
+alongside `locked`, and the menu reads **Desk: in a call (MSTeams), sent**.
+Only busy or free and the app's name leave the PC: no meeting titles, people
+or audio. It needs no sign-in, no Teams setting and no admin rights. An app
+that holds the microphone without being a call (dictation, say) can go in
+`desk_call_ignore`. See [ADR 0005](docs/adr/0005-calls-are-judged-by-the-microphone.md).
 
 ### Pop-ups from the box
 

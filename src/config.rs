@@ -56,6 +56,14 @@ pub struct Config {
     /// Send the ping history to the desk box's Network page. Only matters
     /// while `desk_enabled` is on and history is kept.
     pub desk_pings: bool,
+    /// Tell the desk box when the PC is in a call (an app is using the
+    /// microphone), so its drink reminder doesn't chime. Only matters while
+    /// `desk_enabled` is on.
+    pub desk_calls: bool,
+    /// Apps that hold the microphone without being a call (dictation, a
+    /// voice assistant), by exe or package name, such as `chrome.exe` or
+    /// `MSTeams`. Case doesn't matter, nor does `.exe`.
+    pub desk_call_ignore: Vec<String>,
 }
 
 impl Default for Config {
@@ -78,6 +86,8 @@ impl Default for Config {
             desk_notices: true,
             auto_update: true,
             desk_pings: true,
+            desk_calls: true,
+            desk_call_ignore: Vec::new(),
         }
     }
 }
@@ -183,6 +193,12 @@ impl Config {
             self.active_end = schedule::format_hhmm(m);
         }
         self.active_days.dedup();
+        self.desk_call_ignore = self
+            .desk_call_ignore
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         self
     }
 }
@@ -260,6 +276,23 @@ mod tests {
         assert!(cfg.desk_notices);
         let cfg = Config::from_json(r#"{"desk_notices": false}"#).unwrap();
         assert!(!cfg.desk_notices);
+    }
+
+    #[test]
+    fn calls_are_reported_unless_turned_off() {
+        // A config file from before calls were reported gets them on.
+        let cfg = Config::from_json(
+            r#"{"host":"10.0.0.1","desk_enabled":true,"desk_url":"http://box:3006","desk_token":"abc"}"#,
+        )
+        .unwrap();
+        assert!(cfg.desk_calls);
+        assert!(cfg.desk_call_ignore.is_empty());
+        let cfg = Config::from_json(
+            r#"{"desk_calls": false, "desk_call_ignore": [" chrome.exe ", "", "MSTeams"]}"#,
+        )
+        .unwrap();
+        assert!(!cfg.desk_calls);
+        assert_eq!(cfg.desk_call_ignore, ["chrome.exe", "MSTeams"]);
     }
 
     #[test]
