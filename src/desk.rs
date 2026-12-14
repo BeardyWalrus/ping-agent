@@ -110,7 +110,9 @@ pub struct Presence {
     pub call: Option<String>,
 }
 
+#[cfg(test)]
 impl Presence {
+    /// The lock state alone, as a copy with calls off sends it.
     pub fn lock_only(locked: bool) -> Presence {
         Presence {
             locked,
