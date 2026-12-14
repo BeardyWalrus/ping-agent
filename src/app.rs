@@ -23,6 +23,7 @@ use winapi::um::winuser::{
 };
 
 use crate::autostart;
+use crate::calls;
 use crate::config::{Config, APP_NAME};
 use crate::desk::{self, DeskMsg, DeskStatus};
 use crate::history::{History, Row};
@@ -505,7 +506,7 @@ fn build_ui(mut data: App) -> Result<Ui, nwg::NwgError> {
 
     // Desk box group: the PC's lock state, for the desk lamp.
     nwg::CheckBox::builder()
-        .text("Tell the desk box when this PC is locked")
+        .text("Tell the desk box when this PC is locked or in a call")
         .position((16, y + 2))
         .size((358, 24))
         .parent(&data.settings)
@@ -738,7 +739,7 @@ impl App {
         }
     }
 
-    /// The thread that posts the lock state to the desk box.
+    /// The thread that posts the lock state, and calls, to the desk box.
     fn start_desk(&self) {
         let (tx, rx) = channel::<DeskMsg>();
         let (shared, status, pending) = {
@@ -759,7 +760,9 @@ impl App {
                     status,
                     pending,
                     desk::HEARTBEAT,
+                    calls::CHECK_EVERY,
                     desk::post,
+                    |cfg| calls::detect(&cfg.desk_call_ignore),
                     move || notice.notice(),
                 )
             })
@@ -1145,8 +1148,10 @@ impl App {
                 desk_token: self.desk_token_input.text(),
                 desk_notices: self.desk_notices_check.check_state() == nwg::CheckBoxState::Checked,
                 auto_update: self.auto_update_check.check_state() == nwg::CheckBoxState::Checked,
-                // Not in the Settings window: kept as it is in config.json.
+                // Not in the Settings window: kept as they are in config.json.
                 desk_pings: self.state.borrow().config.desk_pings,
+                desk_calls: self.state.borrow().config.desk_calls,
+                desk_call_ignore: self.state.borrow().config.desk_call_ignore.clone(),
             };
             cfg.validate()?;
             Ok(cfg.normalized())
