@@ -13,6 +13,7 @@ mod stats;
 mod toast;
 mod update;
 mod upload;
+mod wifi;
 
 #[cfg(windows)]
 mod app;

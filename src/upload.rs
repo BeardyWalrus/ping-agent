@@ -9,6 +9,10 @@
 //! batches of [`CHUNK`]. Nothing older than [`LOOKBACK_DAYS`] is sent. A
 //! failure isn't retried early: the next round asks again and carries on.
 //! The box skips rows it already has, so sending one twice does no harm.
+//!
+//! Each post also carries the Wi-Fi access point the PC is on and its signal
+//! (`wifi.rs`), read once a round, so the box's Network page shows which unit
+//! the PC is joined to. A PC on a cable sends none.
 
 use std::io::Read;
 use std::sync::{Arc, Mutex};
@@ -19,6 +23,7 @@ use chrono::{DateTime, Local, TimeZone};
 use crate::config::Config;
 use crate::history::{History, Row};
 use crate::stats::PingOutcome;
+use crate::wifi::Wifi;
 
 /// The first round, a little after start-up.
 pub const FIRST: Duration = Duration::from_secs(20);
@@ -47,9 +52,13 @@ pub fn sample(row: &Row) -> serde_json::Value {
     }
 }
 
-pub fn body(host: &str, rows: &[Row]) -> String {
+pub fn body(host: &str, rows: &[Row], wifi: Option<&Wifi>) -> String {
     let samples: Vec<serde_json::Value> = rows.iter().map(sample).collect();
-    serde_json::json!({"source": "pc", "host": host, "samples": samples}).to_string()
+    let mut value = serde_json::json!({"source": "pc", "host": host, "samples": samples});
+    if let Some(wifi) = wifi {
+        value["wifi"] = wifi.json();
+    }
+    value.to_string()
 }
 
 /// The `last` of the box's reply: the newest time it holds, whole seconds,
@@ -111,6 +120,7 @@ pub fn round(
     history: &History,
     now: DateTime<Local>,
     known: &mut Known,
+    wifi: Option<&Wifi>,
     send: &impl Fn(&str, &str, &str) -> Result<Option<i64>, String>,
 ) -> usize {
     if !wanted(cfg) {
@@ -120,7 +130,7 @@ pub fn round(
     let host = cfg.host.clone();
     let last = match &known.0 {
         Some((h, last)) if *h == host => *last,
-        _ => match send(&cfg.desk_url, &cfg.desk_token, &body(&host, &[])) {
+        _ => match send(&cfg.desk_url, &cfg.desk_token, &body(&host, &[], wifi)) {
             Ok(last) => last,
             Err(_) => {
                 known.0 = None;
@@ -141,7 +151,7 @@ pub fn round(
         .collect();
     let mut sent = 0;
     for batch in rows.chunks(CHUNK) {
-        match send(&cfg.desk_url, &cfg.desk_token, &body(&host, batch)) {
+        match send(&cfg.desk_url, &cfg.desk_token, &body(&host, batch, wifi)) {
             Ok(Some(newest)) => {
                 known.0 = Some((host.clone(), Some(newest)));
                 sent += batch.len();
@@ -163,13 +173,22 @@ pub fn run_uploader(
     history: History,
     first: Duration,
     every: Duration,
+    read_wifi: impl Fn() -> Option<Wifi>,
     send: impl Fn(&str, &str, &str) -> Result<Option<i64>, String>,
 ) {
     std::thread::sleep(first);
     let mut known = Known::default();
     loop {
         let cfg = shared.lock().unwrap().clone();
-        round(&cfg, &history, Local::now(), &mut known, &send);
+        let wifi = if wanted(&cfg) { read_wifi() } else { None };
+        round(
+            &cfg,
+            &history,
+            Local::now(),
+            &mut known,
+            wifi.as_ref(),
+            &send,
+        );
         std::thread::sleep(every);
     }
 }
@@ -264,7 +283,7 @@ mod tests {
             sample(&row(at, "h", PingOutcome::Error("no route".into()))),
             serde_json::json!([1_800_000_000, null, "error"])
         );
-        let b: serde_json::Value = serde_json::from_str(&body("10.0.0.1", &[])).unwrap();
+        let b: serde_json::Value = serde_json::from_str(&body("10.0.0.1", &[], None)).unwrap();
         assert_eq!(
             b,
             serde_json::json!({"source": "pc", "host": "10.0.0.1", "samples": []})
@@ -303,7 +322,7 @@ mod tests {
 
         let fake = FakeBox::new(None);
         let mut known = Known::default();
-        let sent = round(&cfg(), &history, now, &mut known, &|b, t, x| {
+        let sent = round(&cfg(), &history, now, &mut known, None, &|b, t, x| {
             fake.send(b, t, x)
         });
         assert_eq!(sent, 5);
@@ -312,7 +331,7 @@ mod tests {
         assert_eq!(fake.sample_count(1), 5, "then the week, this host only");
 
         // Next round: nothing new, so nothing is posted.
-        let sent = round(&cfg(), &history, now, &mut known, &|b, t, x| {
+        let sent = round(&cfg(), &history, now, &mut known, None, &|b, t, x| {
             fake.send(b, t, x)
         });
         assert_eq!(sent, 0);
@@ -323,7 +342,7 @@ mod tests {
         history
             .append(&row(later, "192.168.86.1", reply(7)))
             .unwrap();
-        let sent = round(&cfg(), &history, later, &mut known, &|b, t, x| {
+        let sent = round(&cfg(), &history, later, &mut known, None, &|b, t, x| {
             fake.send(b, t, x)
         });
         assert_eq!(sent, 1);
@@ -342,7 +361,7 @@ mod tests {
         }
         let fake = FakeBox::new(Some(times[1].timestamp()));
         let mut known = Known::default();
-        let sent = round(&cfg(), &history, now, &mut known, &|b, t, x| {
+        let sent = round(&cfg(), &history, now, &mut known, None, &|b, t, x| {
             fake.send(b, t, x)
         });
         assert_eq!(sent, 2);
@@ -359,7 +378,7 @@ mod tests {
         }
         let fake = FakeBox::new(None);
         let mut known = Known::default();
-        let sent = round(&cfg(), &history, now, &mut known, &|b, t, x| {
+        let sent = round(&cfg(), &history, now, &mut known, None, &|b, t, x| {
             fake.send(b, t, x)
         });
         assert_eq!(sent, CHUNK + 10);
@@ -381,13 +400,13 @@ mod tests {
         let mut fake = FakeBox::new(None);
         fake.fail_on = Some(2);
         let mut known = Known::default();
-        let sent = round(&cfg(), &history, now, &mut known, &|b, t, x| {
+        let sent = round(&cfg(), &history, now, &mut known, None, &|b, t, x| {
             fake.send(b, t, x)
         });
         assert_eq!(sent, 0);
         assert_eq!(known, Known::default());
 
-        let sent = round(&cfg(), &history, now, &mut known, &|b, t, x| {
+        let sent = round(&cfg(), &history, now, &mut known, None, &|b, t, x| {
             fake.send(b, t, x)
         });
         assert_eq!(sent, 1);
@@ -402,7 +421,7 @@ mod tests {
         let mut known = Known(Some(("192.168.86.1".into(), Some(now.timestamp()))));
         let mut other = cfg();
         other.host = "10.0.0.1".into();
-        round(&other, &history, now, &mut known, &|b, t, x| {
+        round(&other, &history, now, &mut known, None, &|b, t, x| {
             fake.send(b, t, x)
         });
         assert_eq!(fake.bodies.borrow()[0]["host"], "10.0.0.1");
@@ -441,7 +460,7 @@ mod tests {
             },
         ] {
             let mut known = Known(Some(("192.168.86.1".into(), None)));
-            assert_eq!(round(&off, &history, now, &mut known, &send), 0);
+            assert_eq!(round(&off, &history, now, &mut known, None, &send), 0);
             assert_eq!(known, Known::default());
         }
         assert!(fake.bodies.borrow().is_empty());
@@ -457,7 +476,7 @@ mod tests {
             ),
             fake::response("401 Unauthorized", br#"{"detail":"bad desk token"}"#),
         ]);
-        assert_eq!(post(&base, "tok", &body("h", &[])), Ok(None));
+        assert_eq!(post(&base, "tok", &body("h", &[], None)), Ok(None));
         let req = requests.recv().unwrap();
         assert!(req.head.starts_with("POST /api/net/pings "));
         assert!(req.head.to_ascii_lowercase().contains("x-desk-token: tok"));
@@ -465,8 +484,45 @@ mod tests {
         assert_eq!(sent["source"], "pc");
 
         assert_eq!(
-            post(&base, "wrong", &body("h", &[])),
+            post(&base, "wrong", &body("h", &[], None)),
             Err("box said 401".into())
         );
+    }
+
+    #[test]
+    fn the_wifi_point_rides_on_every_post() {
+        let history = temp_history("wifi");
+        let now = Local::now();
+        history
+            .append(&row(
+                now - chrono::Duration::seconds(30),
+                "192.168.86.1",
+                reply(4),
+            ))
+            .unwrap();
+        let fake = FakeBox::new(None);
+        let wifi = Wifi {
+            bssid: "38:86:f7:fa:4d:ab".into(),
+            rssi: Some(-58),
+        };
+        let mut known = Known::default();
+        round(
+            &cfg(),
+            &history,
+            now,
+            &mut known,
+            Some(&wifi),
+            &|b, t, x| fake.send(b, t, x),
+        );
+        let bodies = fake.bodies.borrow();
+        assert_eq!(bodies.len(), 2);
+        for b in bodies.iter() {
+            assert_eq!(
+                b["wifi"],
+                serde_json::json!({"bssid": "38:86:f7:fa:4d:ab", "rssi": -58})
+            );
+        }
+        let none: serde_json::Value = serde_json::from_str(&body("h", &[], None)).unwrap();
+        assert!(none.get("wifi").is_none());
     }
 }

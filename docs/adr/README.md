@@ -11,3 +11,4 @@ change gets a record here.
 | [0003](0003-desk-notices-stay-until-dismissed.md) | Desk notices show as a toast that stays until dismissed | Accepted |
 | [0004](0004-ping-history-is-pushed-to-the-desk-box.md) | The ping history is pushed to the desk box, which keeps track of what it has | Accepted |
 | [0005](0005-calls-are-judged-by-the-microphone.md) | Calls are judged by which apps are using the microphone | Accepted |
+| [0006](0006-the-wifi-point-comes-from-netsh.md) | The Wi-Fi access point comes from netsh and rides on the ping posts | Accepted |
