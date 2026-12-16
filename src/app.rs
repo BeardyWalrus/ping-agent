@@ -784,6 +784,7 @@ impl App {
                     History::new(dir),
                     upload::FIRST,
                     upload::EVERY,
+                    crate::wifi::read,
                     upload::post,
                 )
             })
