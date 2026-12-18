@@ -179,18 +179,33 @@ pub fn run_uploader(
     std::thread::sleep(first);
     let mut known = Known::default();
     loop {
-        let cfg = shared.lock().unwrap().clone();
-        let wifi = if wanted(&cfg) { read_wifi() } else { None };
-        round(
-            &cfg,
-            &history,
-            Local::now(),
-            &mut known,
-            wifi.as_ref(),
-            &send,
-        );
+        guarded_round(&shared, &history, &mut known, &read_wifi, &send);
         std::thread::sleep(every);
     }
+}
+
+/// One round that can't end the thread: a panic in it is caught, the box is
+/// asked afresh next round, and the uploads carry on. A poisoned config lock
+/// is still read.
+pub fn guarded_round(
+    shared: &Arc<Mutex<Config>>,
+    history: &History,
+    known: &mut Known,
+    read_wifi: &impl Fn() -> Option<Wifi>,
+    send: &impl Fn(&str, &str, &str) -> Result<Option<i64>, String>,
+) -> Option<usize> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cfg = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let wifi = if wanted(&cfg) { read_wifi() } else { None };
+        round(&cfg, history, Local::now(), known, wifi.as_ref(), send)
+    }));
+    if outcome.is_err() {
+        *known = Known::default();
+    }
+    outcome.ok()
 }
 
 #[cfg(test)]
@@ -524,5 +539,59 @@ mod tests {
         }
         let none: serde_json::Value = serde_json::from_str(&body("h", &[], None)).unwrap();
         assert!(none.get("wifi").is_none());
+    }
+
+    #[test]
+    fn a_panic_in_a_round_doesnt_stop_the_next_one() {
+        let history = temp_history("panic");
+        let now = Local::now();
+        history
+            .append(&row(
+                now - chrono::Duration::seconds(30),
+                "192.168.86.1",
+                reply(4),
+            ))
+            .unwrap();
+        let shared = Arc::new(Mutex::new(cfg()));
+        let fake = FakeBox::new(None);
+        let mut known = Known::default();
+        let panics = std::cell::Cell::new(true);
+        let read_wifi = || {
+            if panics.replace(false) {
+                panic!("netsh gave something odd");
+            }
+            None
+        };
+        let send = |b: &str, t: &str, x: &str| fake.send(b, t, x);
+        assert_eq!(
+            guarded_round(&shared, &history, &mut known, &read_wifi, &send),
+            None
+        );
+        assert_eq!(known, Known::default());
+        assert_eq!(
+            guarded_round(&shared, &history, &mut known, &read_wifi, &send),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_poisoned_config_lock_is_still_read() {
+        let history = temp_history("poisoned");
+        let shared = Arc::new(Mutex::new(cfg()));
+        let poison = shared.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(shared.is_poisoned());
+        let fake = FakeBox::new(None);
+        let mut known = Known::default();
+        let send = |b: &str, t: &str, x: &str| fake.send(b, t, x);
+        assert_eq!(
+            guarded_round(&shared, &history, &mut known, &|| None, &send),
+            Some(0)
+        );
+        assert_eq!(fake.bodies.borrow().len(), 1);
     }
 }
