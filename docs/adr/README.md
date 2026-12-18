@@ -12,3 +12,4 @@ change gets a record here.
 | [0004](0004-ping-history-is-pushed-to-the-desk-box.md) | The ping history is pushed to the desk box, which keeps track of what it has | Accepted |
 | [0005](0005-calls-are-judged-by-the-microphone.md) | Calls are judged by which apps are using the microphone | Accepted |
 | [0006](0006-the-wifi-point-comes-from-netsh.md) | The Wi-Fi access point comes from netsh and rides on the ping posts | Accepted |
+| [0007](0007-the-uploads-cannot-stop-for-good.md) | The uploads can't stop for good: netsh gets 5 s and a round can't end the thread | Accepted |

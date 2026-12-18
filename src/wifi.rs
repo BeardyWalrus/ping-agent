@@ -5,7 +5,13 @@
 //! board drop out on the same unit (local-docker ADR 0221).
 //!
 //! A PC on a cable, or with Wi-Fi off, has no connected interface and sends
-//! nothing.
+//! nothing. netsh gets a few seconds and is killed after that, so a hung netsh
+//! can't hold up the uploads (18 Dec 2026: they stopped while the rest of the
+//! app carried on).
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The access point and its signal, as the box's `wifi` object takes them.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,17 +90,54 @@ fn from_block(block: &[(String, String)]) -> Option<Wifi> {
     Some(Wifi { bssid, rssi })
 }
 
-/// Run netsh with no console window and read its answer.
+/// How long netsh gets. It answers in milliseconds; when the WLAN service is
+/// stuck it can hang for good, and the upload round waits on it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const NETSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run a command and return its output, or None if it doesn't finish within
+/// `timeout` (it's killed then) or can't start. Output is read on its own
+/// thread, so a full pipe can't hold the command up.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn output_within(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        out
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    reader.join().ok()
+}
+
+/// Run netsh with no console window and read its answer, giving up after
+/// [`NETSH_TIMEOUT`].
 #[cfg(windows)]
 pub fn read() -> Option<Wifi> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("netsh")
-        .args(["wlan", "show", "interfaces"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    parse(&String::from_utf8_lossy(&out.stdout))
+    let mut cmd = Command::new("netsh");
+    cmd.args(["wlan", "show", "interfaces"])
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = output_within(cmd, NETSH_TIMEOUT)?;
+    parse(&String::from_utf8_lossy(&out))
 }
 
 #[cfg(not(windows))]
@@ -128,6 +171,31 @@ There is 1 interface on the system:
     Rssi                   : -58
     Profile                : Home
 ";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_answers_gives_its_output() {
+        let mut cmd = Command::new("echo");
+        cmd.arg("hello");
+        let out = output_within(cmd, Duration::from_secs(5)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_hangs_is_killed_at_the_timeout() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let started = Instant::now();
+        assert_eq!(output_within(cmd, Duration::from_millis(200)), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_command_that_cannot_start_gives_nothing() {
+        let cmd = Command::new("no-such-command-pingagent-test");
+        assert_eq!(output_within(cmd, Duration::from_secs(1)), None);
+    }
 
     #[test]
     fn reads_the_access_point_and_rssi() {
